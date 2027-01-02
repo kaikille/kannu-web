@@ -2,7 +2,7 @@
 // there, and who was seen in the rooms it is not in. "The voice room" in src/docs/design.md has the
 // rules as the spec every platform follows; voice_room.cpp implements them for Linux and Windows.
 import * as signals from './signal.js';
-import { Comings, PauseWatch, SoundWatch, SpeechWatch, makeUptime } from './watches.js';
+import { CameraWatch, Comings, PauseWatch, SoundWatch, SpeechWatch, makeUptime } from './watches.js';
 
 // Milliseconds, but for the two that are compared with events, whose times are whole seconds.
 export const TIMING = {
@@ -21,8 +21,16 @@ export const TIMING = {
   speechHolds: 800,
   mutedAfter: 1000,
   chimesApart: 1000,
+  cameraCheck: 500,
+  // A camera counts as off once no picture of it came for this long.
+  cameraHolds: 3000,
   hereEvery: 300000,
   hereGathers: 1000,
+  // How long a device on record at the join is shown as connecting before its link is opened.
+  expectedFor: 10000,
+  // How long after a join the others of the group have to show that they are in the room, before the
+  // page says that nobody is.
+  looksFor: 2000,
   // Outside the room a device stays on record this many seconds after its newest event.
   recordHolds: 720,
   recordCheck: 30000,
@@ -75,6 +83,11 @@ export class VoiceRoom {
       isSpeaking: false,
       isMuted: false,
       isDeafened: false,
+      camera: 'off',
+    };
+    engine.onCameraEnded = () => {
+      this.closeCamera();
+      this.onCameraLost?.(null);
     };
     this.ownSessions = new Set();
     // Devices that said they left. A join of theirs that arrives late is not acted on.
@@ -114,6 +127,7 @@ export class VoiceRoom {
       });
       if (turn !== this.turn) return;
       const stay = this.enter(group);
+      this.play('came');
       try {
         await this.send(stay, { type: 'join' });
       } catch (error) {
@@ -133,20 +147,22 @@ export class VoiceRoom {
     const session = this.makeId();
     this.ownSessions.add(session);
     const holds = Math.floor(this.timing.speechHolds / this.timing.soundCheck);
-    const present = new Set(this.hints.get(group)?.keys());
+    const expected = this.hints.get(group) ?? new Map();
     this.hints.delete(group);
     const stay = {
       group,
       session,
       me: { account: this.account, session },
       links: new Map(),
+      // The devices on record at the join whose link is not open yet, as `hints` has them.
+      expected,
       // The devices whose link was connected in this stay: { connectedAt, joins, due }.
       reached: new Map(),
       // When the first and the last event of each device were sent, by its clock.
       said: new Map(),
       // What each device said of its hearing, with the number of that event.
       heard: new Map(),
-      comings: new Comings(this.timing.chimesApart, this.now(), present),
+      comings: new Comings(this.timing.chimesApart, this.now(), new Set(expected.keys())),
       pauses: new PauseWatch(this.timing.longestPause, this.uptime),
       speech: new SpeechWatch(holds),
       saidAt: this.uptime(),
@@ -155,17 +171,39 @@ export class VoiceRoom {
       isSayingHere: false,
       isHereOwed: false,
       isJoiningAgain: false,
+      // Whether others of the group may be in the room that this browser has not heard of yet.
+      isLooking: (this.service.members(group) ?? []).some((one) => one !== this.account),
+      isSoundHeld: false,
+      // The person's own camera: off, opening or on.
+      camera: 'off',
+      ownFace: null,
+      // Counts the cameras opened and closed.
+      cameraTurn: 0,
+      ownFaceTurn: null,
     };
     this.stay = stay;
     // What the person switched while the microphone was asked for.
     this.syncMicrophone();
+    if (expected.size)
+      this.after(this.timing.expectedFor, () => {
+        expected.clear();
+        if (this.stay === stay) this.publish();
+      });
+    if (stay.isLooking)
+      this.after(this.timing.looksFor, () => {
+        stay.isLooking = false;
+        if (this.stay === stay) this.publish();
+      });
     this.watchLinks(stay);
     this.watchSounds(stay);
+    this.watchCameras(stay);
     this.publish();
     return stay;
   }
 
-  leave() {
+  // `isHeard` is false when nobody is there to hear the sound of it, as when the page goes.
+  leave({ isHeard = true } = {}) {
+    if (this.stay && isHeard) this.play('went');
     this.turn += 1;
     this.joining = null;
     return this.depart();
@@ -182,6 +220,7 @@ export class VoiceRoom {
     const connected = [...stay.links.values()].filter((link) => link.state === 'connected');
     this.endStay();
     for (const { peer } of connected) this.record(peer, stay.group, this.now());
+    for (const { peer, sentAt } of stay.expected.values()) this.record(peer, stay.group, sentAt);
     this.publish();
     await this.send(stay, { type: 'leave' }).catch(() => {});
   }
@@ -254,14 +293,15 @@ export class VoiceRoom {
     for (const [key, { peer }] of hinted ?? [])
       if (!members?.includes(peer.account)) hinted.delete(key);
     const stay = this.stay?.group === group ? this.stay : null;
-    if (stay && !members?.includes(this.account)) {
+    if ((stay || this.joining === group) && !members?.includes(this.account)) {
       // Nothing this device sends would reach the group any more.
       this.log('the room ended: this device is in the group no more');
       this.turn += 1;
       this.joining = null;
+      if (stay) this.play('went');
       this.endStay();
     } else if (stay) {
-      for (const { peer } of [...stay.links.values()])
+      for (const { peer } of [...stay.links.values(), ...stay.expected.values()])
         if (!members.includes(peer.account)) this.part(stay, peer);
     }
     this.publish();
@@ -330,12 +370,15 @@ export class VoiceRoom {
       // When the other device sent the answer that the link took, by its clock.
       answeredAt: null,
       sound: null,
+      camera: null,
+      face: null,
       engine: this.engine.makeLink(),
     };
     link.engine.setVolume(this.choices.volume(peer.account));
     link.engine.setPlaying(!this.choices.state.isDeafened);
     link.engine.onState = (state) => this.linkIs(stay, link, state);
     stay.links.set(keyOf(peer), link);
+    stay.expected.delete(keyOf(peer));
     this.after(this.timing.connectTimeout, () => {
       if (!link.hasConnected) this.fail(stay, link);
     });
@@ -374,8 +417,9 @@ export class VoiceRoom {
     link.state = state;
     this.log(`link to ${short(link.peer.account)} is ${state}`);
     if (state !== 'connected') {
-      link.sound = null;
+      link.sound = link.camera = null;
     } else {
+      link.camera ??= new CameraWatch(this.timing.cameraHolds, this.uptime);
       const looks = (ms) => Math.floor(ms / this.timing.soundCheck);
       link.sound ??= new SoundWatch(looks(this.timing.speechHolds), looks(this.timing.mutedAfter));
       if (!link.hasConnected) {
@@ -394,7 +438,7 @@ export class VoiceRoom {
   fail(stay, link) {
     if (!this.isHeld(stay, link) || link.state === 'failed') return;
     link.state = 'failed';
-    link.sound = null;
+    link.sound = link.camera = null;
     link.engine.close();
     this.log(`link to ${short(link.peer.account)} failed`);
     const device = stay.reached.get(keyOf(link.peer));
@@ -425,6 +469,7 @@ export class VoiceRoom {
     const key = keyOf(peer);
     const link = stay.links.get(key);
     if (link) this.closeLink(stay, link);
+    stay.expected.delete(key);
     stay.reached.delete(key);
     stay.heard.delete(key);
   }
@@ -554,6 +599,8 @@ export class VoiceRoom {
         this.oweHere(stay);
       }
       this.syncMicrophone();
+      if (chosen.camera !== before.camera && stay.camera !== 'off')
+        this.openCamera().catch((error) => this.onCameraLost?.(error));
     }
     this.publish();
   }
@@ -598,8 +645,68 @@ export class VoiceRoom {
     );
     if (this.stay !== stay) return;
     links.forEach((link, i) => looks[i] && link.sound?.look(looks[i]));
+    stay.isSoundHeld = this.engine.isHeld();
     if (this.choices.isMicrophoneClosed) stay.speech.clear();
     else stay.speech.look(links.length ? this.engine.loudness() : null);
+    this.publish();
+  }
+
+  // The cameras
+
+  // Opens the person's camera for everyone in the room, or opens it anew after a change of camera.
+  // It fails when the camera is refused, which is then off.
+  async openCamera() {
+    const { stay } = this;
+    if (!stay) return;
+    const turn = ++stay.cameraTurn;
+    if (stay.camera !== 'on') stay.camera = 'opening';
+    this.publish();
+    try {
+      const face = await this.engine.openCamera(this.choices.state.camera);
+      if (turn !== stay.cameraTurn || this.stay !== stay || !face) return;
+      Object.assign(stay, { ownFace: face, ownFaceTurn: turn, camera: 'on' });
+      this.publish();
+      await this.engine.sendCamera();
+    } catch (error) {
+      if (turn !== stay.cameraTurn || this.stay !== stay) return;
+      this.log(`the camera could not be opened: ${error.name}`);
+      this.closeCamera();
+      throw error;
+    }
+  }
+
+  closeCamera() {
+    const { stay } = this;
+    if (!stay) return;
+    stay.cameraTurn += 1;
+    stay.camera = 'off';
+    stay.ownFace = null;
+    this.engine.closeCamera();
+    this.publish();
+  }
+
+  // The picture of a participant's camera by their key, or the person's own without one.
+  faceOf(key = null) {
+    return (key === null ? this.stay?.ownFace : this.stay?.links.get(key)?.face) ?? null;
+  }
+
+  watchCameras(stay) {
+    this.after(this.timing.cameraCheck, async () => {
+      if (this.stay !== stay) return;
+      await this.lookAtCameras(stay);
+      this.watchCameras(stay);
+    });
+  }
+
+  async lookAtCameras(stay) {
+    const links = [...stay.links.values()].filter((link) => link.camera);
+    const faces = await Promise.all(links.map((link) => link.engine.face().catch(() => null)));
+    if (this.stay !== stay) return;
+    links.forEach((link, i) => {
+      if (!faces[i]) return;
+      link.face = faces[i].stream;
+      link.camera?.look(faces[i].pictures);
+    });
     this.publish();
   }
 
@@ -650,7 +757,7 @@ export class VoiceRoom {
     this.log(`sent ${kind} as ${stay.session}, ${content.length} characters`);
   }
 
-  describe(stay, { peer, state, sound }) {
+  describe(stay, { id, peer, state, sound, camera, engine }) {
     const key = keyOf(peer);
     const device = stay.reached.get(key);
     return {
@@ -666,6 +773,10 @@ export class VoiceRoom {
       isMuted: sound?.isMuted ?? false,
       isDeafened: stay.heard.get(key)?.isDeafened ?? false,
       volume: this.choices.volume(peer.account),
+      // Names the link whose camera shows, or is null while none does.
+      face: camera?.isOn ? id : null,
+      // Whether their Kannu shows cameras, or null before that is known.
+      showsCameras: state === 'connected' ? engine.showsCameras() : null,
     };
   }
 
@@ -673,9 +784,12 @@ export class VoiceRoom {
   publish() {
     this.trimRecord();
     const { stay } = this;
+    const expected = [...(stay?.expected.values() ?? [])];
+    const links = expected.map(({ peer }) => ({ peer, state: 'connecting' }));
     const participants = stay
-      ? [...stay.links.values()].map((link) => this.describe(stay, link))
+      ? [...stay.links.values(), ...links].map((link) => this.describe(stay, link))
       : [];
+    if (participants.length) stay.isLooking = false;
     const seen = {};
     for (const [group, hinted] of this.hints)
       seen[group] = [...hinted.values()].map(({ peer }) => ({
@@ -688,10 +802,14 @@ export class VoiceRoom {
       isJoining: Boolean(this.joining),
       participants,
       connection: connectionOf(participants),
+      isLooking: stay?.isLooking ?? false,
+      isSoundHeld: Boolean(stay?.isSoundHeld && !this.choices.state.isDeafened),
       seen,
       isSpeaking: stay?.speech.isSpeaking ?? false,
       isMuted: this.choices.state.isMuted,
       isDeafened: this.choices.state.isDeafened,
+      camera: stay?.camera ?? 'off',
+      ownFace: stay?.ownFace ? stay.ownFaceTurn : null,
     };
     if (JSON.stringify(state) === JSON.stringify(this.state)) return;
     this.state = state;

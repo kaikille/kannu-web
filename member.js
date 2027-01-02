@@ -6,10 +6,12 @@ import {
   Proposals,
   createApplicationMessageIntent,
   createInboxRelayListEvent,
+  createInviteIntent,
   createNip65RelayListEvent,
   deserializeApplicationData,
   filterDeletedKeyPackages,
   getEventHash,
+  getKeyPackage,
   getNip65Relays,
   selectCurrentKeyPackages,
 } from './build/marmot.js';
@@ -17,6 +19,10 @@ import { relayAddress, relaysNamed } from './relays.js';
 
 export const KIND = { profile: 0, deletion: 5, chat: 9, relays: 10002, inbox: 10050, keyPackage: 30443 };
 const CLIENT_NAME = 'kannu-web';
+// An invitation goes to the devices whose KeyPackage is this recent, in seconds, and to no more of them
+// than this, as in MDK.
+const RECENT = 30 * 24 * 60 * 60;
+const MOST_DEVICES = 20;
 
 // The fields of a profile, none where it is missing or is no profile.
 function fieldsOf(profile) {
@@ -41,6 +47,7 @@ export class Member {
     // Called with a group's id when its members, its name or this account's place in it changed.
     this.onGroup = null;
     this.onInvitations = null;
+    this.deleting = new Set();
     const { groups, invites } = this.client;
     for (const name of ['created', 'joined', 'loaded', 'imported'])
       groups.on(name, (group) => this.watch(group));
@@ -157,6 +164,8 @@ export class Member {
   // Tells of each group that is not as it was at the last look.
   compare() {
     const now = new Map(this.groups().map((group) => [group.id, JSON.stringify(group)]));
+    // One that is being deleted goes in one step, not its others first.
+    for (const id of this.deleting) if (this.known.has(id)) now.set(id, this.known.get(id));
     const changed = [...new Set([...now.keys(), ...this.known.keys()])].filter(
       (id) => now.get(id) !== this.known.get(id),
     );
@@ -219,9 +228,23 @@ export class Member {
     return group.idStr;
   }
 
-  // Invites an account by its KeyPackage. It resolves to added, notReachable when the account has
-  // published none, or needsAppUpdate when none of them fits the group.
+  // Gives a group another name, which an admin may.
+  async renameGroup(groupId, name) {
+    await this.changeGroup(groupId, { name });
+  }
+
+  async changeGroup(groupId, changes) {
+    const step = Proposals.proposeUpdateMetadata(changes);
+    await this.client.groups.commit(groupId, { extraProposals: [step] });
+  }
+
+  // Invites an account with each of its devices, and makes it an admin beside the others, so that
+  // it may name the group and let others in too. It resolves to added, or to why nobody was:
+  // alreadyIn, notReachable when the account has published no KeyPackage, needsAppUpdate when none of
+  // them fits the group, noInboxRelay when it names no relay for invitations, or notDelivered when
+  // none of those took one.
   async invite(groupId, account) {
+    if (this.group(groupId)?.members.includes(account)) return 'alreadyIn';
     const list = await this.relays.newest(KIND.relays, account, this.home);
     const theirs = this.writtenTo(list);
     const found = await this.relays.request(theirs, [
@@ -233,10 +256,49 @@ export class Member {
     const current = selectCurrentKeyPackages(filterDeletedKeyPackages(packages, deleted));
     if (!current.length) return 'notReachable';
     const group = await this.client.groups.get(groupId);
-    const fitting = current.find((event) => group.evaluateKeyPackage(event).eligible);
-    if (!fitting) return 'needsAppUpdate';
-    await this.client.groups.invite(groupId, fitting);
-    return 'added';
+    const intents = this.devicesOf(current.filter((event) => group.evaluateKeyPackage(event).eligible));
+    if (!intents.length) return 'needsAppUpdate';
+    // The commit alone puts the account on the list of members, so it waits until an invitation has
+    // somewhere to go.
+    if (!(await this.relays.getUserInboxRelays(account)).length) return 'noInboxRelay';
+    const adminPubkeys = [...this.group(groupId).admins, account];
+    const [{ welcomeDelivery }] = await this.client.groups.send(groupId, {
+      ...intents[0],
+      extraProposals: [
+        ...intents.flatMap((intent) => intent.extraProposals),
+        Proposals.proposeUpdateMetadata({ adminPubkeys }),
+      ],
+      welcomeRecipients: intents.flatMap((intent) => intent.welcomeRecipients),
+    });
+    const outcomes = welcomeDelivery.outcomes ?? [];
+    for (const { error } of outcomes.filter(({ kind }) => kind === 'failed'))
+      this.log(`an invitation did not go out: ${error}`);
+    if (outcomes.some(({ kind }) => kind === 'succeeded')) return 'added';
+    await this.remove(groupId, account).catch((error) =>
+      this.log(`a member without an invitation stays: ${error.message}`),
+    );
+    return 'notDelivered';
+  }
+
+  // The checked invitations to these KeyPackages, the newest first: each recent one, or the newest when
+  // none is, and one for each key a device signs with.
+  devicesOf(packages) {
+    const since = Math.floor(this.now() / 1000) - RECENT;
+    const recent = packages.filter((event) => event.created_at >= since);
+    const keys = new Set();
+    const intents = [];
+    for (const event of recent.length ? recent : packages) {
+      try {
+        const intent = createInviteIntent({ keyPackageEvent: event, actorPubkey: this.id });
+        const key = String(getKeyPackage(event).leafNode.signaturePublicKey);
+        if (!keys.has(key)) intents.push(intent);
+        keys.add(key);
+      } catch (error) {
+        this.log(`a KeyPackage was passed over: ${error.message}`);
+      }
+      if (intents.length === (recent.length ? MOST_DEVICES : 1)) break;
+    }
+    return intents;
   }
 
   // Takes an account out of the group with every device it has there, which an admin may.
@@ -256,12 +318,28 @@ export class Member {
     if (this.isOnlyAdmin(groupId)) throw new Error('the only admin cannot leave');
     const group = this.group(groupId);
     if (!group?.isIn || group.members.length === 1) return this.client.groups.destroy(groupId);
-    if (group.admins.includes(this.id)) {
-      const adminPubkeys = group.admins.filter((id) => id !== this.id);
-      const step = Proposals.proposeUpdateMetadata({ adminPubkeys });
-      await this.client.groups.commit(groupId, { extraProposals: [step] });
-    }
+    if (group.admins.includes(this.id))
+      await this.changeGroup(groupId, { adminPubkeys: group.admins.filter((id) => id !== this.id) });
     await this.client.groups.leave(groupId);
+  }
+
+  // Takes everyone else out of a group in one step, which an admin may, and then forgets it. It fails
+  // when no relay took that, and the group stays as it was.
+  async deleteGroup(groupId) {
+    const group = this.group(groupId);
+    if (!group) return;
+    const others = group.isIn ? group.members.filter((id) => id !== this.id) : [];
+    this.deleting.add(groupId);
+    try {
+      if (others.length) {
+        const extraProposals = others.map((id) => Proposals.proposeRemoveUser(id));
+        await this.client.groups.commit(groupId, { extraProposals });
+      }
+      await this.client.groups.destroy(groupId);
+    } finally {
+      this.deleting.delete(groupId);
+      this.compare();
+    }
   }
 
   // Takes this browser's KeyPackages off the relays, so that nobody invites it any more.

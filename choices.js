@@ -1,5 +1,5 @@
-// What the person chose for the sound of their calls in this browser, for every call and between
-// calls, as CallChoices has it in the apps. Kept until a sign-out by whoever is given each change.
+// What the person chose for their calls in this browser, for every call and between calls, as
+// CallChoices has it in the apps. Kept until a sign-out by whoever is given each change.
 export const NORMAL_VOLUME = 100;
 export const MAX_VOLUME = 200;
 
@@ -14,6 +14,11 @@ const first = () => ({
   suppressesNoise: true,
   // The microphone they picked, by the browser's name for it, or null for the browser's own pick.
   microphone: null,
+  camera: null,
+  // The accounts whose camera they hid for themselves.
+  hiddenFaces: [],
+  // Whether the page asks before a join that leaves another voice room.
+  asksBeforeSwitch: true,
 });
 
 const within = (percent) => Math.round(Math.min(Math.max(percent, 0), MAX_VOLUME));
@@ -25,9 +30,12 @@ export class Choices {
     this.onKeep = onKeep;
     this.listeners = new Set();
     for (const [name, value] of Object.entries(this.state))
-      if (name !== 'volumes' && name !== 'microphone' && typeof kept?.[name] === typeof value)
+      if (typeof value === 'boolean' && typeof kept?.[name] === 'boolean')
         this.state[name] = kept[name];
-    if (typeof kept?.microphone === 'string') this.state.microphone = kept.microphone;
+    for (const device of ['microphone', 'camera'])
+      if (typeof kept?.[device] === 'string') this.state[device] = kept[device];
+    if (Array.isArray(kept?.hiddenFaces))
+      this.state.hiddenFaces = kept.hiddenFaces.filter((account) => typeof account === 'string');
     for (const [account, percent] of Object.entries(kept?.volumes ?? {}))
       if (Number.isFinite(percent)) this.state.volumes = this.withVolume(account, percent);
   }
@@ -56,6 +64,15 @@ export class Choices {
 
   setVolume(account, percent) {
     this.change({ volumes: this.withVolume(account, percent) });
+  }
+
+  hidesFace(account) {
+    return this.state.hiddenFaces.includes(account);
+  }
+
+  setFaceHidden(account, isHidden) {
+    const others = this.state.hiddenFaces.filter((one) => one !== account);
+    this.change({ hiddenFaces: isHidden ? [...others, account] : others });
   }
 
   // Unmuting ends a deafening too: who wants to be heard wants to hear the answer.
