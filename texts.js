@@ -1,6 +1,8 @@
 // Every word a person reads on the page, the Linux app's where it has them, but for the account's
 // two keys, which the page calls the Kannu ID and the recovery key. session.js gives values, and only
 // here do they become words.
+import { LONGEST } from './names.js';
+
 export const TEXTS = {
   opening: 'Opening',
   elsewhereTitle: 'Kannu is open in another tab',
@@ -67,6 +69,7 @@ export const TEXTS = {
   noMessages: 'No messages yet',
 
   voiceRoom: 'Voice room',
+  inVoiceRoom: 'In the voice room',
   join: 'Join',
   joining: 'Joining',
   leave: 'Leave',
@@ -77,8 +80,8 @@ export const TEXTS = {
   unmute: 'Unmute',
   deafen: 'Deafen',
   undeafen: 'Undeafen',
-  deafenHint: 'Hear nobody, and nobody hears you (Ctrl+Shift+D)',
-  undeafenHint: 'Hear the others again (Ctrl+Shift+D)',
+  deafenHint: 'Hear nobody, and nobody hears you',
+  undeafenHint: 'Hear the others again',
   you: 'You',
   speaking: 'Speaking',
   muted: 'Muted',
@@ -96,7 +99,14 @@ export const TEXTS = {
   online: 'Online',
   offline: 'Offline',
   settings: 'Settings',
-  madeUpName: 'Kannu picked this name for you. You cannot choose your own yet.',
+  madeUpName: 'Kannu picked this name for you.',
+  changeName: 'Change name',
+  name: 'Name',
+  nameHint:
+    'Anyone can look this name up, not only your friends, so a nickname will do. Leave it empty and Kannu picks one for you.',
+  save: 'Save',
+  saving: 'Saving',
+  nameSaved: 'Saved. It can take a few hours before everyone sees it.',
   kannuId: 'Kannu ID',
   kannuIdHint:
     'Friends invite you with it, and it is safe to share. The Kannu app calls it a public key.',
@@ -147,6 +157,7 @@ export const initial = (name) =>
 export const invitedBy = (from) => `From ${from}`;
 export const unread = (name, count) => `${name}, ${count} unread`;
 export const volumeOf = (name) => `Volume of ${name}`;
+export const changeVolumeOf = (name) => `Change the volume of ${name}`;
 export const percent = (value) => `${value} %`;
 export const withKeys = (text, keys) => `${text} (${keys})`;
 export const inState = (state) => `${TEXTS.voiceRoom}: ${state}`;
@@ -162,14 +173,17 @@ export function preview({ draft, last }) {
 const listed = (names) =>
   names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 
+// Why a name was not saved.
+export const nameProblem = (why) =>
+  why === 'tooLong'
+    ? `A name can have ${LONGEST} characters at most.`
+    : 'Your name was not saved. Check your connection and try again.';
+
 export const person = ({ name, isOwnAccount }) =>
   isOwnAccount ? 'You, on another device' : name || 'A member';
 
-// Who is in a room, this person first while they are in it.
-export function peopleInRoom(people, isThere) {
-  const names = people.map(person);
-  return `In the room: ${listed(isThere ? [TEXTS.you, ...names] : names)}`;
-}
+// Who is in a room that this browser is not in.
+export const peopleInRoom = (people) => `In the room: ${listed(people.map(person))}`;
 
 export const connection = (value) =>
   ({
